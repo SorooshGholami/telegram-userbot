@@ -1,25 +1,15 @@
-# Credentials and account state - never commit any of these.
-.env
 *.session
 *.session-journal
+.env
 userbot.db
-targets.txt
-
-# Runtime output
-notify_spool/
+userbot.db-shm
+userbot.db-wal
 downloads/
+targets.txt
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+notify_spool/
 userbot.log
 systemd/userbot.rendered.service
-
-# Python
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-
-# Editors / OS
-.vscode/
-.idea/
-.DS_Store

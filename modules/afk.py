@@ -8,13 +8,12 @@ import time
 from telethon import TelegramClient, events
 
 import storage
-from config import load_config
+from config import get_config
 from core import command
 
 log = logging.getLogger("userbot.afk")
 
 GROUP = "Automation"
-_cfg = load_config()
 
 _last_reply: dict[int, float] = {}
 _own_replies: set[int] = set()  # IDs of auto-replies we sent ourselves
@@ -95,7 +94,8 @@ def setup(client: TelegramClient) -> None:
         text = (event.raw_text or "").strip()
         if text.startswith(MARK):
             return
-        if text.startswith((f"{_cfg.prefix}afk", f"{_cfg.prefix}unafk")):
+        prefix = get_config().prefix
+        if text.startswith((f"{prefix}afk", f"{prefix}unafk")):
             return
 
         if storage.get_key("afk"):

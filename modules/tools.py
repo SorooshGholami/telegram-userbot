@@ -1,15 +1,48 @@
-"""Quick notes plus media download and upload."""
+"""Quick notes plus hardened media download and upload."""
 from __future__ import annotations
 
 import html
-import os
 import time
+from pathlib import Path
 
 import storage
+from config import PROJECT_ROOT, anchor_path, get_config
 from core import command
 
 GROUP = "Tools"
-DOWNLOAD_DIR = "downloads"
+DOWNLOAD_DIR = PROJECT_ROOT / "downloads"
+
+_SENSITIVE_NAMES = {".env", "id_rsa", "id_ed25519", "id_ecdsa", "authorized_keys"}
+_SENSITIVE_SUFFIXES = (".session", ".session-journal", ".pem", ".key")
+
+
+def validate_upload_path(raw_path: str) -> tuple[Path | None, str | None]:
+    """Validate a host file path for .up, blocking credentials/sessions and optional jail escapes."""
+    candidate = Path(raw_path.strip()).expanduser()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None, "File not found."
+
+    if not resolved.is_file():
+        return None, "File not found."
+
+    name_lower = resolved.name.lower()
+    if (
+        name_lower in _SENSITIVE_NAMES
+        or name_lower.startswith(".env.")
+        or name_lower.endswith(_SENSITIVE_SUFFIXES)
+        or name_lower.startswith("userbot.db")
+    ):
+        return None, "Refused: uploading credentials, session files, or local database files is blocked."
+
+    upload_root = get_config().upload_root
+    if upload_root:
+        allowed = anchor_path(upload_root).resolve()
+        if not resolved.is_relative_to(allowed):
+            return None, f"Refused: path must stay inside UPLOAD_ROOT ({allowed})."
+
+    return resolved, None
 
 
 @command(r"save (\w+)(?: ([\s\S]+))?", usage=".save <name> [text]", desc="Save a note", group=GROUP)
@@ -60,12 +93,12 @@ async def download(event) -> None:
         await event.edit("Reply to a message containing a file.")
         return
 
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     status = await event.edit("Downloading...")
     started = time.perf_counter()
 
-    path = await reply.download_media(file=DOWNLOAD_DIR)
-    size_mb = os.path.getsize(path) / 1024 / 1024
+    path = await reply.download_media(file=str(DOWNLOAD_DIR))
+    size_mb = Path(path).stat().st_size / 1024 / 1024
 
     await status.edit(
         f"<code>{html.escape(str(path))}</code>\n"
@@ -76,11 +109,11 @@ async def download(event) -> None:
 
 @command(r"up (.+)", usage=".up <path>", desc="Upload a file from the host", group=GROUP)
 async def upload(event) -> None:
-    path = event.pattern_match.group(1).strip()
-    if not os.path.isfile(path):
-        await event.edit("File not found.")
+    resolved, err = validate_upload_path(event.pattern_match.group(1))
+    if err or resolved is None:
+        await event.edit(err or "File not found.")
         return
 
     await event.edit("Uploading...")
-    await event.client.send_file(event.chat_id, path, force_document=True)
+    await event.client.send_file(event.chat_id, str(resolved), force_document=True)
     await event.delete()

@@ -1,4 +1,4 @@
-"""Userbot core: command registry, module autoloader, error handling."""
+"""Userbot core: command registry, module autoloader, task lifecycle, error handling."""
 from __future__ import annotations
 
 import asyncio
@@ -32,18 +32,37 @@ class Command:
 
 
 REGISTRY: list[Command] = []
+_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def command(pattern: str, usage: str = "", desc: str = "", group: str = "General"):
     """Register a command. Write the pattern without the prefix; it is added at load time."""
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-        REGISTRY.append(
-            Command(pattern=pattern, func=func, usage=usage or pattern, desc=desc, group=group)
-        )
+        if not any(c.pattern == pattern and c.func is func for c in REGISTRY):
+            REGISTRY.append(
+                Command(pattern=pattern, func=func, usage=usage or pattern, desc=desc, group=group)
+            )
         return func
 
     return decorator
+
+
+def register_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    """Track a background asyncio task so shutdown cancels it cleanly."""
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+    return task
+
+
+async def cancel_tasks() -> None:
+    """Cancel and await all registered background tasks during shutdown."""
+    tasks = list(_TASKS)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _TASKS.clear()
 
 
 def safe(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -86,11 +105,6 @@ async def _report(event: events.NewMessage.Event, text: str) -> None:
 async def resolve_peer(client: TelegramClient, raw: str):
     """Resolve any username, ID, or phone number Telegram can find.
 
-    This mirrors what a human does when typing a username into the search bar and
-    sending a message: Telegram permits it as long as the recipient's privacy
-    settings allow messages from non-contacts, which is the default for most
-    accounts. The real anti-spam boundary is volume and pace, not prior contact.
-
     Returns None when the target cannot be resolved.
     """
     try:
@@ -106,7 +120,7 @@ def load_modules(client: TelegramClient, prefix: str) -> int:
     for info in pkgutil.iter_modules(modules.__path__):
         mod = importlib.import_module(f"modules.{info.name}")
         if hasattr(mod, "setup"):
-            mod.setup(client)  # non-command handlers, e.g. auto-reply
+            mod.setup(client)  # non-command handlers, e.g. auto-reply & pollers
         log.info("Loaded module: %s", info.name)
 
     esc = re.escape(prefix)

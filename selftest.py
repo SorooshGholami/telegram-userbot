@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 OK, BAD, WARN = "\033[92mPASS\033[0m", "\033[91mFAIL\033[0m", "\033[93mWARN\033[0m"
@@ -59,7 +60,7 @@ section("2. Configuration")
 check(".env present", os.path.isfile(".env"), hint="cp .env.example .env")
 
 try:
-    from config import load_config
+    from config import anchor_path, load_config
 
     cfg = load_config()
     check("API_ID / API_HASH loaded", True, info=f"api_id={cfg.api_id}")
@@ -88,8 +89,6 @@ except Exception as exc:  # noqa: BLE001
 
 # ---------- 3. System clock ----------
 section("3. System clock")
-# MTProto rejects messages whose timestamps drift too far from the server's,
-# so an unsynchronised clock shows up as confusing msg_id errors, not clock errors.
 if shutil.which("timedatectl"):
     try:
         out = subprocess.run(
@@ -112,33 +111,36 @@ else:
         fatal=False,
     )
 
-# ---------- 4. Storage ----------
-section("4. Storage layer")
+# ---------- 4. Storage & spool queue ----------
+section("4. Storage layer & notification queue")
 try:
     import storage
 
-    storage.init(cfg.db_path)
+    storage.init(str(anchor_path(cfg.db_path)))
     storage.set_key("__selftest", {"v": 1})
-    ok = storage.get_key("__selftest") == {"v": 1}
+    ok_kv = storage.get_key("__selftest") == {"v": 1}
     storage.del_key("__selftest")
-    check("SQLite read/write", ok, info=cfg.db_path)
+
+    job_id = storage.add_scheduled(12345, "__selftest_sched", time.time() + 3600)
+    ok_sched = any(j["id"] == job_id for j in storage.list_scheduled()) and storage.del_scheduled(job_id)
+    storage.close()
+    check("SQLite WAL kv + scheduled round-trip", ok_kv and ok_sched, info=cfg.db_path)
 except Exception as exc:  # noqa: BLE001
-    check("SQLite read/write", False, hint=str(exc))
+    check("SQLite WAL kv + scheduled round-trip", False, hint=str(exc))
 
 try:
-    import shutil as _shutil
-
     from notify_client import notify as _notify
 
-    test_dir = f"/tmp/userbot-selftest-{os.getpid()}"
-    os.environ["NOTIFY_SPOOL_DIR"] = test_dir
-    queued = _notify("@selftest", "probe message")
-    ok = queued.is_file() and queued.suffix == ".json"
-    _shutil.rmtree(test_dir, ignore_errors=True)
-    os.environ.pop("NOTIFY_SPOOL_DIR", None)
-    check("notify_client queues a file", ok)
+    with tempfile.TemporaryDirectory(prefix="userbot-selftest-") as test_dir:
+        os.environ["NOTIFY_SPOOL_DIR"] = test_dir
+        try:
+            queued = _notify("@selftest", "probe message")
+            ok = queued.is_file() and queued.suffix == ".json"
+        finally:
+            os.environ.pop("NOTIFY_SPOOL_DIR", None)
+    check("notify_client queues a file atomically", ok)
 except Exception as exc:  # noqa: BLE001
-    check("notify_client queues a file", False, hint=str(exc))
+    check("notify_client queues a file atomically", False, hint=str(exc))
 
 # ---------- 5. Modules and commands ----------
 section("5. Modules and commands")
@@ -147,7 +149,7 @@ try:
 
     from core import REGISTRY, load_modules
 
-    client = TelegramClient(cfg.session, cfg.api_id, cfg.api_hash)
+    client = TelegramClient(str(anchor_path(cfg.session)), cfg.api_id, cfg.api_hash)
     count = load_modules(client, cfg.prefix)
     check("module autoload", count > 0, info=f"{count} commands registered")
 

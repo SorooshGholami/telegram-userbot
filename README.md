@@ -1,14 +1,37 @@
-# Telegram Userbot (Telethon)
+# Telegram Userbot (Telethon v2.0)
 
 [![CI](https://github.com/SorooshGholami/telegram-userbot/actions/workflows/ci.yml/badge.svg)](https://github.com/SorooshGholami/telegram-userbot/actions/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![Python 3.10–3.13](https://img.shields.io/badge/Python-3.10--3.13-3776ab)
+![Telethon](https://img.shields.io/badge/MTProto-Telethon-26a5e4)
+![License](https://img.shields.io/badge/License-Proprietary-slate)
 
-A modular userbot that runs on **your own Telegram account**, not a BotFather bot. You type commands prefixed with `.` in your *own* messages; the userbot edits the message in place and replaces it with the result. It also exposes a local queue so your other scripts can push notifications through the account.
+A modular, self-hosted **Telethon userbot** running on your personal Telegram account — dot-command automation, persistent SQLite (WAL) scheduling, hardened systemd deployment, and a zero-dependency **atomic file-spool queue** so your own Linux/Python/Bash scripts can push Telegram notifications without touching Telethon or conflicting with the live session.
 
-> **Read [SECURITY.md](SECURITY.md) before your first run.** The session file this creates is equivalent to full access to your Telegram account. Never commit it, and never commit `.env`.
+Target platform: any Linux with Python 3.10 or newer — desktop, Raspberry Pi, or VPS.
 
-Target platform: any Linux with Python 3.10 or newer - desktop or VPS.
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[External Scripts<br/>cron / Bash / Python] -->|"notify_client.py<br/>(atomic .tmp → .json)"| B[(notify_spool/)]
+    B -->|polled every 5s| C[modules/notify.py<br/>FloodWait-safe + failed/]
+    D[Your Telegram<br/>Dot-Commands] --> E[core.py<br/>@command + autoloader + safe]
+    E --> F[(SQLite WAL<br/>userbot.db: kv · notes · scheduled)]
+    F -->|persistent dispatcher| G[modules/sender.py<br/>.send · .sched · .bulk]
+    C --> H[Single Telethon MTProto Session]
+    E --> H
+    G --> H
+```
+
+### What is new in v2.0
+
+- **Persistent SQLite (WAL) Scheduler:** `.sched` jobs are now stored in SQLite (`scheduled` table) and dispatched by a background loop, surviving restarts cleanly — with `.scheds` to list pending jobs and `.unsched <id>` to cancel them.
+- **Interactive Queue Management (`.queue`):** Inspect pending/quarantined `notify_spool/` items directly from Telegram, re-queue failed deliveries with `.queue retry`, or purge them with `.queue clear`.
+- **Hardened File Upload Guard:** `.up <path>` now blocks accidental uploads of credentials, sessions, databases, and SSH keys (`.env`, `*.session`, `userbot.db*`, `*.pem`/`*.key`) and supports an optional `UPLOAD_ROOT` directory jail.
+- **Lazy Config & Clean Shutdown:** Removed import-time `.env` crashes, anchored all relative paths (`targets.txt`, `downloads/`, `userbot.db`, `notify_spool/`) to the project root, and added clean cancellation of background tasks + SQLite close on exit.
+- **Full Test Suite, Linting & Docker:** Added `tests/` (`pytest` / `unittest`), `ruff` + `shellcheck` in GitHub Actions CI across Python 3.10–3.13, `pyproject.toml`, and `Dockerfile`.
 
 ---
 
@@ -17,14 +40,14 @@ Target platform: any Linux with Python 3.10 or newer - desktop or VPS.
 | | |
 |---|---|
 | Python | 3.10+ (`slots=True` on dataclasses) |
-| System packages | `git`, `python3`, `python3-venv`, `python3-pip` |
+| System packages | `python3`, `python3-venv`, `python3-pip` |
 | Credentials | `API_ID` and `API_HASH` from [my.telegram.org](https://my.telegram.org) → API development tools |
 | Network | Outbound access to Telegram data centres |
 
-On Debian/Ubuntu, `python3-venv` ships as a separate package and its absence is the most common setup failure:
+On Debian/Ubuntu:
 
 ```bash
-sudo apt install git python3 python3-venv python3-pip
+sudo apt install python3 python3-venv python3-pip
 ```
 
 ---
@@ -34,22 +57,21 @@ sudo apt install git python3 python3-venv python3-pip
 ```bash
 git clone https://github.com/SorooshGholami/telegram-userbot.git
 cd telegram-userbot
-bash install.sh             # venv, dependencies, and a .env copied from .env.example
-nano .env                   # fill in API_ID and API_HASH - selftest fails without them
+bash install.sh
 source .venv/bin/activate
-python selftest.py          # health check, no network calls
+python selftest.py          # offline health check, no network calls
 python userbot.py           # first run: asks for phone number and login code
 ```
 
 Then, in Saved Messages, send `.ping` followed by `.help`.
 
-> **`userbot.session` is equivalent to full access to your account.** Anyone holding that file logs in without a phone number or code. It is covered by `.gitignore`, along with `.env` and `userbot.db`. Keep its permissions at `600` and never copy it to a shared machine.
+> **`userbot.session` is equivalent to full access to your account.** Anyone holding that file logs in without a phone number or code. It is covered by `.gitignore`. Keep its permissions at `600` and never copy it to a shared machine.
 
 ---
 
 ## Notifications from your own scripts
 
-For a Python or bash script to push a Telegram message through this account, without importing Telethon or talking to a live client:
+Push a Telegram message from any Bash or Python script without importing Telethon or opening a second MTProto connection:
 
 ```bash
 python3 notify_client.py "@username" "Order #4821 just shipped."
@@ -60,13 +82,10 @@ from notify_client import notify
 notify("@username", "Order #4821 just shipped.")
 ```
 
-This does not send anything by itself - it drops a small JSON file into `notify_spool/`. The running userbot polls that directory (`NOTIFY_POLL_INTERVAL`, default 5s) and sends each message using its own already-logged-in session, with a small randomised gap between deliveries (`NOTIFY_MIN_DELAY` / `NOTIFY_MAX_DELAY`, default 2–6s).
+`notify_client.py` writes a small JSON file atomically (`.tmp` → rename) into `notify_spool/`. The running userbot (`modules/notify.py`) polls that directory (`NOTIFY_POLL_INTERVAL`, default `5s`) and sends each message over its single authenticated session with a randomised gap (`NOTIFY_MIN_DELAY`–`NOTIFY_MAX_DELAY`, default `2–6s`).
 
-**Why a file queue instead of an HTTP API:** a Telethon session only tolerates one active connection. An HTTP server would need to either share the running client (extra plumbing for no real benefit at this volume) or spin up a second client per request (session conflicts, and a slower, heavier round trip for something as simple as "send this text"). A queue directory needs no port, no auth token, and both `notify_client.py` and the userbot already share the one client that is already connected.
-
-**Why this only makes sense at low volume:** the userbot resolves targets exactly like `.send` does - any username or ID Telegram can find, not only people you have already messaged, mirroring what a human does by typing a username and hitting send. That is fine for occasional messages to a handful of new people a day. It stops being fine the moment it turns into an automated stream to many strangers - that pattern is what Telegram's anti-spam system is built to catch, regardless of which tool is doing the sending. If your volume grows past a personal, occasional scale, a proper Bot API bot - which Telegram explicitly designs for automated, higher-volume notifications - is the right tool, not a personal account.
-
-Delivery requires the userbot process to actually be running (`systemctl status userbot`); `notify_client.py` only queues, it does not send. Permanently undeliverable messages (unresolvable target, blocked, malformed file) move to `notify_spool/failed/` with the reason recorded alongside, rather than disappearing silently. Transient conditions are treated differently: on a `FloodWait` the queue simply pauses and the message stays put, so a temporary rate limit never costs you a valid notification.
+- **Why a file queue instead of an HTTP API:** A Telethon session tolerates one active connection. A local `0700` spool directory needs no open port, no auth token, and zero dependencies in calling scripts.
+- **Failure handling:** Permanently undeliverable files move to `notify_spool/failed/` alongside a `.error.txt` reason (inspect/retry anytime via `.queue`). Transient `FloodWaitError` pauses the cycle and leaves the message safely queued.
 
 ---
 
@@ -80,53 +99,39 @@ Delivery requires the userbot process to actually be running (`systemctl status 
 | | `.info` | Details about the replied user |
 | | `.me` | Account summary and dialog counts |
 | Sending | `.send @user text` | Send to anyone Telegram can resolve |
-| | `.sched 10m text` | Delayed send (`s` / `m` / `h`) |
+| | `.sched 10m text` | Persistent delayed send (`s` / `m` / `h`, survives restarts) |
+| | `.scheds` | List pending scheduled messages and ETAs |
+| | `.unsched <id>` | Cancel a pending scheduled message |
 | | `.bulk` | Rate-limited bulk send from `targets.txt`, known dialogs only |
-| Automation | `.afk [reason]` | Auto-reply while away |
+| Automation | `.afk [reason]` | Auto-reply while away (120s per-chat cooldown) |
 | | `.unafk` | Turn it off (any manual message also does) |
-| Chat | `.purge` | Delete your messages from the reply up to now |
+| | `.queue [retry\|clear]` | Inspect, retry, or clear `notify_spool/` & `failed/` |
+| Chat | `.purge` | Delete your messages from the reply up to now (cap 1000) |
 | | `.del` | Delete the replied message |
 | | `.pin [loud]` | Pin a message |
-| | `.mute` / `.unmute` | Mute a user (needs admin rights) |
-| Tools | `.save <name>` / `.get` / `.notes` / `.delnote` | Quick notes |
+| | `.mute` / `.unmute` | Mute a user (supergroups/channels, needs admin rights) |
+| Tools | `.save <name>` / `.get` / `.notes` / `.delnote` | Quick SQLite notes |
 | | `.dl` | Download media from a replied message |
-| | `.up <path>` | Upload a file from the host |
-
-`.bulk` reads `targets.txt`, which is yours and is not committed. Start from the template:
-
-```bash
-cp targets.txt.example targets.txt
-```
+| | `.up <path>` | Upload a host file (blocks secrets/sessions + optional `UPLOAD_ROOT`) |
 
 ---
 
-## Running it permanently (systemd)
+## Running it permanently (systemd or Docker)
 
-The recommended path. `install.sh --service` renders a unit file with your actual user and directory baked in, so there is nothing to edit by hand:
+### systemd (recommended)
+
+`install.sh --service` renders a hardened unit file with your actual user and directory baked in:
 
 ```bash
 bash install.sh --service
-```
-
-**Log in interactively first.** systemd has no terminal, so it cannot type your login code; without an existing session the service fails on every restart.
-
-```bash
-source .venv/bin/activate && python userbot.py    # enter phone + code, then Ctrl+C
+source .venv/bin/activate && python userbot.py    # log in interactively once, then Ctrl+C
 sudo cp systemd/userbot.rendered.service /etc/systemd/system/userbot.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now userbot
+journalctl -u userbot -f
 ```
 
-Day-to-day:
-
-```bash
-systemctl status userbot        # is it alive
-journalctl -u userbot -f        # follow logs
-journalctl -u userbot -n 200    # last 200 lines
-sudo systemctl restart userbot  # after editing modules
-```
-
-The unit ships with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict` and `ProtectHome=read-only`; the only writable path is the project directory. It also gives up after 5 crashes in 5 minutes — an endless reconnect loop looks like abuse from Telegram's side.
+The unit ships with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome=read-only`, and `StartLimitBurst=5` / `300s`.
 
 ### Without systemd
 
@@ -135,15 +140,25 @@ bash run.sh     # nohup in the background, logs to userbot.log
 bash stop.sh    # SIGTERM
 ```
 
-`run.sh` refuses to start when no session file exists (a background process cannot prompt for a login code — it would hang silently) and refuses to start a second copy.
+### Docker
+
+Create `.env` and log in interactively once to generate `userbot.session`, then run:
+
+```bash
+docker build -t telegram-userbot .
+docker run -d --name telegram-userbot --restart unless-stopped \
+  --env-file .env \
+  -v "$(pwd)/userbot.session:/app/userbot.session" \
+  -v "$(pwd)/userbot.db:/app/userbot.db" \
+  -v "$(pwd)/notify_spool:/app/notify_spool" \
+  telegram-userbot
+```
 
 ---
 
 ## What is deliberately not included, and why
 
-**Group-member scraping, cold DMs, and mass group-adding.** These are popular userbot modules with a predictable outcome: a few dozen messages in you hit `PeerFloodError`, then restrictions on messaging strangers, and on repeat, a permanent ban on your number. They also breach Telegram's terms of service. An account you have spent years building is not worth that trade.
-
-**What exists instead:** `.bulk` only delivers to peers already in your dialog list, with a randomised 15–40 second delay, a cap of 50 targets per run, and an immediate stop on `PeerFloodError`. That is enough to notify your clients or a team. It is not enough to spam.
+**Group-member scraping, cold DMs, and mass group-adding.** Those patterns trigger `PeerFloodError`, messaging restrictions, and permanent account bans while breaching Telegram's terms of service. Instead, `.bulk` only delivers to peers already in your dialog list, with a randomised 15–40 second delay, a cap of 50 targets per run, and an immediate halt on `PeerFloodError`.
 
 ---
 
@@ -159,96 +174,26 @@ async def echo(event):
     await event.edit(event.pattern_match.group(1))
 ```
 
-Loading is automatic — no manual registration. For non-command handlers (reacting to incoming messages, for example), define `setup(client)` in the same file; see `modules/afk.py`. Restart the service afterwards.
+Loading is automatic — no manual registration. For non-command handlers or background loops, define `setup(client)` in the same file (see `modules/afk.py` and `modules/notify.py`).
 
 ---
 
-## Operational notes
-
-**Clock synchronisation.** MTProto rejects messages whose timestamps drift too far from the server's, and it surfaces as confusing `msg_id is too low/high` errors rather than anything mentioning time. `selftest.py` checks this. If it warns:
+## Verification & tests
 
 ```bash
-sudo timedatectl set-ntp true
+pytest -v
+ruff check config.py core.py storage.py notify_client.py selftest.py userbot.py modules tests
+shellcheck *.sh
+python selftest.py
 ```
 
-**Backups.** Two files hold all your state: `userbot.session` and `userbot.db`. Back them up together, encrypted. Restoring the session elsewhere gives that machine your account.
-
-**Updating.**
-
-```bash
-git pull
-source .venv/bin/activate && pip install -U -r requirements.txt
-sudo systemctl restart userbot
-```
-
-**Log growth.** Under systemd, `journalctl` rotates automatically. Under `run.sh`, `userbot.log` grows without bound — truncate or rotate it periodically.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for guidelines and security reporting.
 
 ---
 
-## Test status and known limitations
+## License
 
-**Verified on every push, without a Telegram connection** ([CI](.github/workflows/ci.yml), Python 3.10–3.13): every file byte-compiles, all 21 commands autoload, zero regex pattern conflicts, storage layer read/write, and the notify queue writes a spool file. `selftest.py` runs the same checks locally.
-
-**Not verified:** no real Telegram API call is executed in CI. Start your first real run with `.ping` and `.help` in Saved Messages — not with `.bulk`.
-
-| Item | Limitation |
-|---|---|
-| `.sched` | A pending send is lost on restart (held in memory, not the database) |
-| `.mute` / `.unmute` | Supergroups and channels only, not basic groups |
-| `.purge` | Caps at 1000 messages per run |
-| `.up` | Reads any path the service user can read; `ProtectHome=read-only` narrows this under systemd |
-| Session | First login must be interactive |
-
----
-
-## Project layout
-
-```
-userbot.py                 entry point
-core.py                    command registry, module autoloader, error handling
-config.py                  .env loader
-storage.py                 SQLite (key/value + notes)
-selftest.py                pre-flight health check
-notify_client.py           zero-dependency helper: your scripts call this to queue a message
-modules/                   every file here is autoloaded
-  basic.py                 ping, help, id, info, me
-  sender.py                send, sched, bulk
-  notify.py                watches notify_spool/ and delivers queued messages
-  afk.py                   auto-reply
-  chattools.py             purge, del, pin, mute, unmute
-  tools.py                 save/get/notes, dl, up
-install.sh                 venv + dependencies (--service renders a systemd unit)
-run.sh / stop.sh           background launch without systemd
-systemd/userbot.service    unit template, filled in by install.sh --service
-.env.example               template for the credentials file
-targets.txt.example        template for the .bulk target list
-.github/workflows/ci.yml   compile, autoload, pattern-conflict and queue checks
-```
-
-Created at runtime and kept out of git by `.gitignore`:
-
-```
-.env                       your credentials
-targets.txt                your .bulk target list
-userbot.session            login session - full account access
-userbot.db                 notes and key/value state
-notify_spool/              queued and failed notifications
-userbot.log                only when started via run.sh
-```
-
-## About the credentials in `.env`
-
-`API_ID` and `API_HASH` identify the **application**, not the account. Leaking them does not grant access to your Telegram account. The real risk is that if someone else spams using the same credentials, Telegram may block the `api_id` itself, which would break every client you run on it. Telegram also offers no straightforward way to revoke and reissue them.
-
-The genuinely critical file remains `userbot.session`.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md). In short: modules are autoloaded, `python selftest.py` must pass, and scraping / cold-DM / mass-add features are out of scope.
-
-## Licence
-
-see [LICENSE](LICENSE).
+**Proprietary — All Rights Reserved.** This repository is a **public source-available preview**; no licence is granted to use, copy, modify, or distribute the software without prior written permission. See [LICENSE](LICENSE).
 
 ## Disclaimer
 

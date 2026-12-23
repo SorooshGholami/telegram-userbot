@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+__pycache__
+*.pyc
+*.session
+*.session-journal
+.env
+userbot.db*
+targets.txt
+notify_spool/
+downloads/
+tests/
+userbot.log

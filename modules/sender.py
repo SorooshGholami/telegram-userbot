@@ -1,22 +1,39 @@
-"""Sending: single messages, delayed messages, and rate-limited bulk delivery.
+"""Sending: single messages, persistent SQLite scheduled messages, and rate-limited bulk delivery.
 
-Design note: this module deliberately only sends to peers you already have a
+Design note: bulk sending deliberately only delivers to peers you already have a
 dialog with. Group-member scraping and cold DMs are not implemented - they lead
-to PeerFloodError and account bans, not to marketing results.
+to PeerFloodError and account bans, not to reliable operations.
 """
 from __future__ import annotations
 
 import asyncio
 import html
+import logging
 import random
+import time
 
+from telethon import TelegramClient
 from telethon.errors import FloodWaitError, PeerFloodError
 
-from config import load_config
-from core import command, resolve_peer
+import storage
+from config import PROJECT_ROOT, get_config
+from core import command, register_task, resolve_peer
+
+log = logging.getLogger("userbot.sender")
 
 GROUP = "Sending"
-_cfg = load_config()
+SCHED_POLL_INTERVAL = 2.0
+
+
+def _human_remaining(seconds: float) -> str:
+    rem = max(0, int(seconds))
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
 
 
 async def _known_dialog_ids(client) -> set[int]:
@@ -47,6 +64,50 @@ async def _copy_to(client, entity, source) -> None:
         await client.send_message(entity, source.message, formatting_entities=source.entities)
 
 
+def setup(client: TelegramClient) -> None:
+    """Start the persistent SQLite scheduled-message dispatcher when an event loop exists."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        log.debug("No running event loop - scheduled dispatcher not started.")
+        return
+    register_task(loop.create_task(_scheduler_loop(client), name="scheduled-dispatcher"))
+
+
+async def _scheduler_loop(client: TelegramClient) -> None:
+    log.info("Persistent scheduler active (poll every %.1fs)", SCHED_POLL_INTERVAL)
+    while True:
+        try:
+            await process_due_scheduled(client)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - background loop must never die
+            log.exception("Scheduler poll cycle failed")
+        await asyncio.sleep(SCHED_POLL_INTERVAL)
+
+
+async def process_due_scheduled(client: TelegramClient, now: float | None = None) -> int:
+    """Deliver all due scheduled messages stored in SQLite. Returns count sent."""
+    due = storage.due_scheduled(now=now)
+    sent = 0
+    for job in due:
+        try:
+            await client.send_message(job["chat_id"], job["text"])
+            storage.del_scheduled(job["id"])
+            sent += 1
+            log.info("Delivered scheduled job #%s to chat %s", job["id"], job["chat_id"])
+        except FloodWaitError as exc:
+            log.warning("FloodWait %ss delivering scheduled job #%s; retrying later", exc.seconds, job["id"])
+            return sent
+        except PeerFloodError:
+            log.error("PeerFloodError delivering scheduled job #%s; pausing scheduler", job["id"])
+            return sent
+        except Exception:  # noqa: BLE001
+            log.exception("Dropping undeliverable scheduled job #%s", job["id"])
+            storage.del_scheduled(job["id"])
+    return sent
+
+
 @command(
     r"send (\S+) ([\s\S]+)",
     usage=".send <@user|id> <text>",
@@ -71,22 +132,60 @@ async def send_cmd(event) -> None:
 @command(
     r"sched (\d+)([smh]) ([\s\S]+)",
     usage=".sched <10m> <text>",
-    desc="Send to this chat after a delay",
+    desc="Schedule a persistent message to this chat (survives restarts)",
     group=GROUP,
 )
 async def sched_cmd(event) -> None:
     amount = int(event.pattern_match.group(1))
-    unit = event.pattern_match.group(2)
+    unit = event.pattern_match.group(2).lower()
     text = event.pattern_match.group(3)
 
     seconds = amount * {"s": 1, "m": 60, "h": 3600}[unit]
-    if seconds > 86_400:
-        await event.edit("Maximum delay is 24 hours.")
+    if seconds <= 0 or seconds > 7 * 86_400:
+        await event.edit("Delay must be between 1s and 7 days (168h).")
         return
 
-    await event.edit(f"Scheduled to send in <b>{amount}{unit}</b>.", parse_mode="html")
-    await asyncio.sleep(seconds)
-    await event.client.send_message(event.chat_id, text)
+    job_id = storage.add_scheduled(event.chat_id, text, time.time() + seconds)
+    await event.edit(
+        f"Scheduled job <code>#{job_id}</code> in <b>{amount}{unit}</b> (persisted in SQLite).",
+        parse_mode="html",
+    )
+
+
+@command(
+    r"scheds",
+    usage=".scheds",
+    desc="List pending scheduled messages",
+    group=GROUP,
+)
+async def list_sched_cmd(event) -> None:
+    jobs = storage.list_scheduled()
+    if not jobs:
+        await event.edit("No pending scheduled messages.")
+        return
+
+    now = time.time()
+    lines = ["<b>Scheduled messages</b>"]
+    for job in jobs:
+        preview = html.escape(job["text"][:48] + ("..." if len(job["text"]) > 48 else ""))
+        eta = _human_remaining(job["send_at"] - now)
+        lines.append(f"  <code>#{job['id']}</code> in <b>{eta}</b> (chat <code>{job['chat_id']}</code>) - {preview}")
+    await event.edit("\n".join(lines), parse_mode="html")
+
+
+@command(
+    r"unsched (\d+)",
+    usage=".unsched <id>",
+    desc="Cancel a pending scheduled message",
+    group=GROUP,
+)
+async def unsched_cmd(event) -> None:
+    job_id = int(event.pattern_match.group(1))
+    ok = storage.del_scheduled(job_id)
+    await event.edit(
+        f"Cancelled scheduled job <code>#{job_id}</code>." if ok else f"No scheduled job <code>#{job_id}</code>.",
+        parse_mode="html",
+    )
 
 
 @command(
@@ -96,13 +195,15 @@ async def sched_cmd(event) -> None:
     group=GROUP,
 )
 async def bulk_cmd(event) -> None:
+    cfg = get_config()
     reply = await event.get_reply_message()
     if not reply:
         await event.edit("Reply to the message you want to send.")
         return
 
+    targets_file = PROJECT_ROOT / "targets.txt"
     try:
-        with open("targets.txt", encoding="utf-8") as handle:
+        with targets_file.open(encoding="utf-8") as handle:
             raw_targets = [
                 line.strip()
                 for line in handle
@@ -112,9 +213,9 @@ async def bulk_cmd(event) -> None:
         await event.edit("<code>targets.txt</code> not found.", parse_mode="html")
         return
 
-    if len(raw_targets) > _cfg.bulk_cap:
+    if len(raw_targets) > cfg.bulk_cap:
         await event.edit(
-            f"You have {len(raw_targets)} targets but the safe cap is <b>{_cfg.bulk_cap}</b>.\n"
+            f"You have {len(raw_targets)} targets but the safe cap is <b>{cfg.bulk_cap}</b>.\n"
             "Shorten the list, or raise BULK_CAP in .env at your own risk.",
             parse_mode="html",
         )
@@ -153,7 +254,7 @@ async def bulk_cmd(event) -> None:
             await status.edit(f"{index}/{len(raw_targets)} - delivered: {sent}")
 
         # Randomised delay: a machine-regular cadence is exactly what anti-spam looks for.
-        await asyncio.sleep(random.uniform(_cfg.bulk_min_delay, _cfg.bulk_max_delay))
+        await asyncio.sleep(random.uniform(cfg.bulk_min_delay, cfg.bulk_max_delay))
 
     await status.edit(
         f"<b>Done</b>\nDelivered: {sent}\nSkipped (no dialog): {skipped}\nErrors: {failed}",

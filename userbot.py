@@ -12,8 +12,10 @@ import logging
 from telethon import TelegramClient
 
 import storage
-from config import load_config
-from core import load_modules
+from config import anchor_path, load_config
+from core import cancel_tasks, load_modules
+
+__version__ = "2.0.0"
 
 log = logging.getLogger("userbot")
 
@@ -26,15 +28,15 @@ async def main() -> None:
     logging.getLogger("telethon").setLevel(logging.WARNING)
 
     cfg = load_config()
-    storage.init(cfg.db_path)
+    storage.init(str(anchor_path(cfg.db_path)))
 
     client = TelegramClient(
-        cfg.session,
+        str(anchor_path(cfg.session)),
         cfg.api_id,
         cfg.api_hash,
         device_model="Userbot",
         system_version="Linux",
-        app_version="1.0",
+        app_version=__version__,
     )
 
     await client.start()  # prompts for phone and code on first run
@@ -43,7 +45,8 @@ async def main() -> None:
     me = await client.get_me()
 
     log.info(
-        "Userbot online | %s (@%s) | %d commands | prefix '%s'",
+        "Userbot v%s online | %s (@%s) | %d commands | prefix '%s'",
+        __version__,
         me.first_name,
         me.username or "-",
         count,
@@ -53,7 +56,9 @@ async def main() -> None:
     try:
         await client.run_until_disconnected()
     finally:
+        await cancel_tasks()
         await client.disconnect()
+        storage.close()
 
 
 if __name__ == "__main__":
