@@ -9,6 +9,8 @@ A modular, self-hosted **Telethon userbot** running on your personal Telegram ac
 
 Target platform: any Linux with Python 3.10 or newer — desktop, Raspberry Pi, or VPS.
 
+![Telegram Userbot v2.0 — Architecture & Runtime Overview](docs/preview-overview.png)
+
 ---
 
 ## Architecture
